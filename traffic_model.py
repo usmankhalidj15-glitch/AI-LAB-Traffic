@@ -78,6 +78,24 @@ def map_weather_condition(weather_int):
         return mapping.get(int(weather_int), 'Clear')
     return weather_int
 
+
+def predict_single(model, hour, day_of_week, weather_condition):
+    """Predict multiplier for a single instance and return scalar."""
+    res = predict_traffic_batch(model, [hour], [day_of_week], [weather_condition])
+    return float(res[0])
+
+
+def get_model_info(metrics_path='data/task2_metrics.json'):
+    """Load saved metrics about the trained model, if present."""
+    if os.path.exists(metrics_path):
+        try:
+            import json
+            with open(metrics_path, 'r') as f:
+                return json.load(f)
+        except Exception:
+            return None
+    return None
+
 def predict_traffic_batch(model, time_of_day, day_of_week, weather_conditions):
     weather_main = [map_weather_condition(w) for w in weather_conditions]
     

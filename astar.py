@@ -38,47 +38,137 @@ def update_graph_traffic(G, model, hour, day_of_week=0, weather_condition=0):
         data['traffic_level'] = multiplier
         data['weight'] = base_times[i] * multiplier
 
-def astar_path(G, source, target, weight='weight'):
+def astar_path(G, source, target, weight='weight', return_exploration=False):
+    """
+    Enhanced A* implementation with exploration tracking.
+    Using a safer heuristic divisor (35.0 m/s ~ 126 km/h) to ensure admissibility.
+    """
     def heuristic(u, v):
         u_lat = G.nodes[u]['y']
         u_lon = G.nodes[u]['x']
         v_lat = G.nodes[v]['y']
         v_lon = G.nodes[v]['x']
         dist = haversine_distance(u_lat, u_lon, v_lat, v_lon)
-        return dist / 27.7
+        
+        if weight == 'length':
+            # For distance-based routing, the straight-line distance is the 
+            # perfect admissible heuristic (always <= actual road distance).
+            return dist
+        else:
+            # For time-based routing, we divide by the maximum possible speed
+            # (35 m/s) to get a safe underestimate of travel time.
+            return dist / 35.0
 
+    if not return_exploration:
+        try:
+            path = nx.astar_path(G, source, target, heuristic=heuristic, weight=weight)
+            total_time = 0
+            total_dist = 0
+            for i in range(len(path) - 1):
+                u, v = path[i], path[i+1]
+                edge_data = G.get_edge_data(u, v)
+                best_edge = min(edge_data.values(), key=lambda x: x.get(weight, float('inf')))
+                total_time += best_edge.get(weight, 0)
+                total_dist += best_edge.get('length', 0)
+            return path, total_time, total_dist
+        except nx.NetworkXNoPath:
+            return None, 0, 0
+
+    # Manual implementation for exploration tracking (Traversal Visualization)
+    import heapq
+    queue = [(heuristic(source, target), 0, source, None)]
+    enqueued = {source: 0}
+    came_from = {source: None}
+    explored_edges = [] # List of (parent, node, order)
+    visited_nodes = set()
+    
+    while queue:
+        f, g, current, parent = heapq.heappop(queue)
+        
+        if current in visited_nodes:
+            continue
+        visited_nodes.add(current)
+            
+        if parent is not None:
+            explored_edges.append((parent, current, len(explored_edges)))
+        
+        if current == target:
+            path = []
+            curr = target
+            while curr is not None:
+                path.append(curr)
+                curr = came_from[curr]
+            path.reverse()
+            
+            total_dist = 0
+            for i in range(len(path)-1):
+                u, v = path[i], path[i+1]
+                edge_data = G.get_edge_data(u, v)
+                total_dist += min(d.get('length', 0) for d in edge_data.values())
+            return path, g, total_dist, explored_edges
+
+        for neighbor in G.neighbors(current):
+            edge_data = G.get_edge_data(current, neighbor)
+            min_weight = min(data.get(weight, float('inf')) for data in edge_data.values())
+            
+            new_g = g + min_weight
+            if neighbor not in enqueued or new_g < enqueued[neighbor]:
+                enqueued[neighbor] = new_g
+                f = new_g + heuristic(neighbor, target)
+                came_from[neighbor] = current
+                heapq.heappush(queue, (f, new_g, neighbor, current))
+                
+    return None, 0, 0, explored_edges
+        
+def dijkstra_path(G, source, target, weight='weight'):
+    """
+    Standard Dijkstra implementation for baseline comparison.
+    """
     try:
-        path = nx.astar_path(G, source, target, heuristic=heuristic, weight=weight)
+        path = nx.shortest_path(G, source, target, weight=weight)
         total_time = 0
         total_dist = 0
         for i in range(len(path) - 1):
-            u = path[i]
-            v = path[i+1]
-            edge_data = G.get_edge_data(u, v)[0]
-            total_time += edge_data.get('weight', 0)
-            total_dist += edge_data.get('length', 0)
+            u, v = path[i], path[i+1]
+            edge_data = G.get_edge_data(u, v)
+            best_edge = min(edge_data.values(), key=lambda x: x.get(weight, float('inf')))
+            total_time += best_edge.get(weight, 0)
+            total_dist += best_edge.get('length', 0)
         return path, total_time, total_dist
     except nx.NetworkXNoPath:
         return None, 0, 0
-        
+
 def get_alternative_path(G, source, target, main_path, weight='weight'):
     if not main_path:
         return None, 0, 0
         
     original_weights = {}
     for i in range(len(main_path) - 1):
-        u = main_path[i]
-        v = main_path[i+1]
-        for k in G[u][v]:
-            original_weights[(u, v, k)] = G[u][v][k].get(weight, 1)
-            G[u][v][k][weight] = original_weights[(u, v, k)] * 5.0
+        u, v = main_path[i], main_path[i+1]
+        if G.has_edge(u, v):
+            for k, data in G[u][v].items():
+                original_weights[(u, v, k)] = data.get(weight, 1)
+                # Heavy penalty to force a different route
+                G[u][v][k][weight] = original_weights[(u, v, k)] * 100.0
             
-    alt_path, alt_time, alt_dist = astar_path(G, source, target, weight=weight)
+    # Find 2nd best path using Dijkstra (optimal baseline)
+    alt_path, _, _ = dijkstra_path(G, source, target, weight=weight)
     
+    # Restore original weights
     for (u, v, k), w in original_weights.items():
         G[u][v][k][weight] = w
         
-    if alt_path == main_path:
+    if not alt_path or alt_path == main_path:
         return None, 0, 0
+        
+    # Recalculate costs
+    alt_time = 0
+    alt_dist = 0
+    for i in range(len(alt_path) - 1):
+        u, v = alt_path[i], alt_path[i+1]
+        edge_data = G.get_edge_data(u, v)
+        best_edge = min(edge_data.values(), key=lambda x: x.get(weight, float('inf')))
+        alt_time += best_edge.get(weight, 0)
+        alt_dist += best_edge.get('length', 0)
         
     return alt_path, alt_time, alt_dist
